@@ -1,0 +1,107 @@
+name: SHM Phase 1 Validation
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shm-phase1-validation-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Unit and static validation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 24 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Detect dependency lockfiles
+        id: lockfiles
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          found=()
+          for lockfile in package-lock.json npm-shrinkwrap.json yarn.lock pnpm-lock.yaml; do
+            if [[ -f "$lockfile" ]]; then
+              found+=("$lockfile")
+              echo "Found $lockfile"
+            fi
+          done
+
+          if [[ -f package-lock.json || -f npm-shrinkwrap.json ]]; then
+            echo "npm_lockfile=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "npm_lockfile=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=SKIPPED::No npm-compatible lockfile found. Dependency installation and dependency-backed tests are skipped; no lockfile will be generated."
+          fi
+
+      - name: Install locked dependencies
+        if: steps.lockfiles.outputs.npm_lockfile == 'true'
+        run: npm ci
+
+      - name: Run complete project test suite
+        id: full_tests
+        if: steps.lockfiles.outputs.npm_lockfile == 'true'
+        run: npm test
+
+      - name: Run dependency-free unit tests
+        id: builtin_tests
+        if: steps.lockfiles.outputs.npm_lockfile != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test \
+            test/audit.test.js \
+            test/configuration.test.js \
+            test/migration-runner.test.js \
+            test/permissions.test.js
+
+      - name: Check JavaScript syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' file; do
+            echo "Checking $file"
+            node --check "$file"
+          done < <(find scripts server test -type f -name '*.js' -print0)
+
+      - name: Report PostgreSQL validation skipped
+        shell: bash
+        run: |
+          echo "::notice title=SKIPPED::No PostgreSQL integration tests are present. No database service was started, no migrations were applied, and SQL syntax or database compatibility is NOT verified."
+
+      - name: Summarize validation
+        if: always()
+        shell: bash
+        env:
+          HAS_NPM_LOCKFILE: ${{ steps.lockfiles.outputs.npm_lockfile }}
+          FULL_TEST_OUTCOME: ${{ steps.full_tests.outcome }}
+          BUILTIN_TEST_OUTCOME: ${{ steps.builtin_tests.outcome }}
+        run: |
+          {
+            echo "### SHM Phase 1 validation"
+            if [[ "$HAS_NPM_LOCKFILE" == "true" ]]; then
+              echo "- Locked dependency installation: \`npm ci\` (see step result)."
+              echo "- Project tests: \`npm test\` ($FULL_TEST_OUTCOME)."
+            else
+              echo "- Dependency installation: **SKIPPED** (no npm lockfile; no fallback install or generated lockfile)."
+              echo "- Dependency-backed tests: **SKIPPED**."
+              echo "- Dependency-free unit tests: \`node --test\` on the existing test files ($BUILTIN_TEST_OUTCOME)."
+            fi
+            echo "- PostgreSQL integration and migration SQL compatibility: **NOT VERIFIED**; no PostgreSQL service or integration test was configured."
+            echo "- No bootstrap, production database, or external database was used."
+          } >> "$GITHUB_STEP_SUMMARY"
